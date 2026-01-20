@@ -36,13 +36,15 @@ import java.util.List;
  *
  * @author Homak
  */
-@Environment(EnvType.CLIENT)
 public final class CubeRenderer {
 
     private static final List<Cube> queuedCubes = new ArrayList<>();
+    private static final List<CubeFrameTimed> queuedFrameCubes = new ArrayList<>();
     private static final List<Cube> cubesToRemove = new ArrayList<>();
+    private static final List<CubeFrameTimed> frameCubesToRemove = new ArrayList<>();
     private static int tickCounter = 0;
     private static float partialTicks = 0f;
+    private static int frameCounter = 0;
 
     private static final Identifier CUBE_PACKET_ID = new Identifier("tritium", "cube_render");
 
@@ -96,7 +98,7 @@ public final class CubeRenderer {
     }
 
     /**
-     * Schedule a cube to be rendered only on the client.
+     * Schedule a cube to be rendered only on the client with tick-based timing.
      * Call this from client-side code.
      */
     public static void scheduleClient(Vec3d pos, float width, float height, float depth,
@@ -111,22 +113,93 @@ public final class CubeRenderer {
         }
     }
 
+    /**
+     * Schedule a cube to be rendered only on the client with a high precision timing.
+     * This is useful for complex math-driven animations that need frame-accurate timing.
+     * 240 Of the timing unit here equals 1 second.
+     * Automatically translates the given timing variables to the player's current fps.
+     * This means that the cube always runs in 240 fps.
+     */
+    public static void scheduleClient240Hz(Vec3d pos, float width, float height, float depth,
+                                           Vec3d rotation, float scale, Identifier texture,
+                                           int duration, boolean fade, int fadeStart,
+                                           boolean scaleUp, int scaleStart, float scaleFactor,
+                                           float baseAlpha) {
+
+        int currentFPS = MinecraftClient.getInstance().getCurrentFps();
+        if (duration == 1) {
+            int durationA = 1;
+            int fadeStartA = Math.round(fadeStart * (currentFPS / 240f));
+            int scaleStartA = Math.round(scaleStart * (currentFPS / 240f));
+
+            scheduleClientFrames(pos, width, height, depth,
+                    rotation, scale, texture,
+                    durationA, fade, fadeStartA,
+                    scaleUp, scaleStartA, scaleFactor,
+                    baseAlpha);
+        }
+        else {
+            int durationA = Math.max(1, Math.round(duration * (currentFPS / 240f)));
+            int fadeStartA = Math.round(fadeStart * (currentFPS / 240f));
+            int scaleStartA = Math.round(scaleStart * (currentFPS / 240f));
+
+            scheduleClientFrames(pos, width, height, depth,
+                    rotation, scale, texture,
+                    durationA, fade, fadeStartA,
+                    scaleUp, scaleStartA, scaleFactor,
+                    baseAlpha);
+        }
+    }
+
+    private static void scheduleClientFrames(Vec3d pos, float width, float height, float depth,
+                                             Vec3d rotation, float scale, Identifier texture,
+                                             int durationFrames, boolean fade, int fadeStartFrame,
+                                             boolean scaleUp, int scaleStartFrame, float scaleFactor,
+                                             float baseAlpha) {
+        if (durationFrames <= 0) return;
+        synchronized (queuedFrameCubes) {
+            queuedFrameCubes.add(new CubeFrameTimed(
+                    pos, width, height, depth, rotation, scale, texture, durationFrames,
+                    fade, fadeStartFrame, scaleUp, scaleStartFrame, scaleFactor, baseAlpha,
+                    frameCounter
+            ));
+        }
+    }
+
     private static void clientTick() {
         synchronized (queuedCubes) {
-            if (queuedCubes.isEmpty()) return;
-
-            tickCounter++;
-            cubesToRemove.clear();
-            for (Cube cube : queuedCubes) {
-                if (!MinecraftClient.getInstance().isPaused() || !MinecraftClient.getInstance().isInSingleplayer()) {
-                    cube.prevDuration = cube.duration;
-                    cube.duration--;
+            if (!queuedCubes.isEmpty()) {
+                tickCounter++;
+                cubesToRemove.clear();
+                for (Cube cube : queuedCubes) {
+                    if (!MinecraftClient.getInstance().isPaused() || !MinecraftClient.getInstance().isInSingleplayer()) {
+                        cube.prevDuration = cube.duration;
+                        cube.duration--;
+                    }
+                    if (cube.duration <= 0) {
+                        cubesToRemove.add(cube);
+                    }
                 }
-                if (cube.duration <= 0) {
-                    cubesToRemove.add(cube);
-                }
+                queuedCubes.removeAll(cubesToRemove);
             }
-            queuedCubes.removeAll(cubesToRemove);
+        }
+
+        synchronized (queuedFrameCubes) {
+            if (!queuedFrameCubes.isEmpty()) {
+                frameCounter++;
+
+                frameCubesToRemove.clear();
+                for (CubeFrameTimed cube : queuedFrameCubes) {
+                    int framesLived = frameCounter - cube.startFrame;
+
+                    if (framesLived >= cube.durationFrames) {
+                        frameCubesToRemove.add(cube);
+                    }
+                }
+                queuedFrameCubes.removeAll(frameCubesToRemove);
+            } else {
+                frameCounter = 0;
+            }
         }
     }
 
@@ -171,118 +244,246 @@ public final class CubeRenderer {
 
         WorldRenderEvents.AFTER_TRANSLUCENT.register(context -> {
             synchronized (queuedCubes) {
-                if (queuedCubes.isEmpty()) return;
-
-                partialTicks = context.tickDelta();
-
                 MatrixStack matrices = context.matrixStack();
                 Vec3d camPos = context.camera().getPos();
 
-                List<Cube> sortedCubes = new ArrayList<>(queuedCubes);
-                sortedCubes.sort((a, b) -> {
-                    double distA = a.position.squaredDistanceTo(camPos);
-                    double distB = b.position.squaredDistanceTo(camPos);
-                    return Double.compare(distB, distA);
-                });
+                if (!queuedCubes.isEmpty()) {
+                    partialTicks = context.tickDelta();
 
-                RenderSystem.disableCull();
-                RenderSystem.enableBlend();
-                RenderSystem.defaultBlendFunc();
-                RenderSystem.enableDepthTest();
-                RenderSystem.depthMask(false);
+                    List<Cube> sortedCubes = new ArrayList<>(queuedCubes);
+                    sortedCubes.sort((a, b) -> {
+                        double distA = a.position.squaredDistanceTo(camPos);
+                        double distB = b.position.squaredDistanceTo(camPos);
+                        return Double.compare(distB, distA);
+                    });
 
-                RenderSystem.setShader(GameRenderer::getPositionTexColorProgram);
+                    RenderSystem.disableCull();
+                    RenderSystem.enableBlend();
+                    RenderSystem.defaultBlendFunc();
+                    RenderSystem.enableDepthTest();
+                    RenderSystem.depthMask(false);
 
-                for (Cube cube : sortedCubes) {
-                    float interpolatedDuration = cube.prevDuration + (cube.duration - cube.prevDuration) * partialTicks;
-                    float interpolatedTicksLived = cube.maxDuration - interpolatedDuration;
+                    RenderSystem.setShader(GameRenderer::getPositionTexColorProgram);
 
-                    float alpha = cube.baseAlpha;
-                    if (cube.fade) {
-                        if (interpolatedTicksLived >= cube.fadeStart) {
-                            int fadeTicks = cube.maxDuration - cube.fadeStart;
-                            float remainingDuration = Math.max(0, interpolatedDuration - cube.fadeStart);
-                            alpha = cube.baseAlpha * (remainingDuration / fadeTicks);
-                            if (alpha < 0f) alpha = 0f;
-                        }
+                    for (Cube cube : sortedCubes) {
+                        renderCube(matrices, camPos, cube, partialTicks);
                     }
 
-                    float scale = cube.scale;
-                    if (cube.scaleUp) {
-                        if (interpolatedTicksLived >= cube.scaleStart) {
-                            float t = (interpolatedTicksLived - cube.scaleStart) / (cube.maxDuration - cube.scaleStart);
-                            if (t > 1f) t = 1f;
-                            scale = cube.scale * (1f + (cube.scaleFactor - 1f) * t * t);
-                        }
-                    }
-
-                    RenderSystem.setShaderTexture(0, cube.texture);
-                    RenderSystem.setShaderColor(1f, 1f, 1f, alpha);
-
-                    matrices.push();
-                    matrices.translate(cube.position.x - camPos.x, cube.position.y - camPos.y, cube.position.z - camPos.z);
-                    matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees((float) cube.rotation.y));
-                    matrices.multiply(RotationAxis.POSITIVE_X.rotationDegrees((float) cube.rotation.x));
-                    matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees((float) cube.rotation.z));
-
-                    matrices.scale(scale, scale, scale);
-
-                    Matrix4f matrix = matrices.peek().getPositionMatrix();
-                    float hw = cube.width / 2f;
-                    float hh = cube.height / 2f;
-                    float hd = cube.depth / 2f;
-                    int r = 255, g = 255, b = 255;
-                    int a = (int) (alpha * 255);
-
-                    BufferBuilder buffer = Tessellator.getInstance().getBuffer();
-                    buffer.begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_TEXTURE_COLOR);
-
-                    // Front face
-                    buffer.vertex(matrix, -hw, -hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, -hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, -hw, hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
-
-                    // Back face
-                    buffer.vertex(matrix, -hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, -hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
-
-                    // Top face
-                    buffer.vertex(matrix, -hw, hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, -hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
-
-                    // Bottom face
-                    buffer.vertex(matrix, -hw, -hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, -hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, -hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
-
-                    // Right face
-                    buffer.vertex(matrix, hw, -hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, hw, hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
-
-                    // Left face
-                    buffer.vertex(matrix, -hw, -hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, -hw, hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, -hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
-                    buffer.vertex(matrix, -hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
-
-                    Tessellator.getInstance().draw();
-                    matrices.pop();
+                    RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
+                    RenderSystem.depthMask(true);
+                    RenderSystem.enableCull();
+                    RenderSystem.disableBlend();
                 }
+            }
 
-                RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
-                RenderSystem.depthMask(true);
-                RenderSystem.enableCull();
-                RenderSystem.disableBlend();
+            synchronized (queuedFrameCubes) {
+                if (!queuedFrameCubes.isEmpty()) {
+                    MatrixStack matrices = context.matrixStack();
+                    Vec3d camPos = context.camera().getPos();
+                    partialTicks = context.tickDelta();
+
+                    List<CubeFrameTimed> sortedFrameCubes = new ArrayList<>(queuedFrameCubes);
+                    sortedFrameCubes.sort((a, b) -> {
+                        double distA = a.position.squaredDistanceTo(camPos);
+                        double distB = b.position.squaredDistanceTo(camPos);
+                        return Double.compare(distB, distA);
+                    });
+
+                    RenderSystem.disableCull();
+                    RenderSystem.enableBlend();
+                    RenderSystem.defaultBlendFunc();
+                    RenderSystem.enableDepthTest();
+                    RenderSystem.depthMask(false);
+
+                    RenderSystem.setShader(GameRenderer::getPositionTexColorProgram);
+
+                    for (CubeFrameTimed cube : sortedFrameCubes) {
+                        renderCubeFrameTimed(matrices, camPos, cube);
+                    }
+
+                    RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
+                    RenderSystem.depthMask(true);
+                    RenderSystem.enableCull();
+                    RenderSystem.disableBlend();
+                }
             }
         });
+    }
+
+    private static void renderCube(MatrixStack matrices, Vec3d camPos, Cube cube, float partialTicks) {
+        float interpolatedDuration = cube.prevDuration + (cube.duration - cube.prevDuration) * partialTicks;
+        float interpolatedTicksLived = cube.maxDuration - interpolatedDuration;
+
+        float alpha = cube.baseAlpha;
+        if (cube.fade) {
+            if (interpolatedTicksLived >= cube.fadeStart) {
+                int fadeTicks = cube.maxDuration - cube.fadeStart;
+                float remainingDuration = Math.max(0, interpolatedDuration - cube.fadeStart);
+                alpha = cube.baseAlpha * (remainingDuration / fadeTicks);
+                if (alpha < 0f) alpha = 0f;
+            }
+        }
+
+        float scale = cube.scale;
+        if (cube.scaleUp) {
+            if (interpolatedTicksLived >= cube.scaleStart) {
+                float t = (interpolatedTicksLived - cube.scaleStart) / (cube.maxDuration - cube.scaleStart);
+                if (t > 1f) t = 1f;
+                scale = cube.scale * (1f + (cube.scaleFactor - 1f) * t * t);
+            }
+        }
+
+        RenderSystem.setShaderTexture(0, cube.texture);
+        RenderSystem.setShaderColor(1f, 1f, 1f, alpha);
+
+        matrices.push();
+        matrices.translate(cube.position.x - camPos.x, cube.position.y - camPos.y, cube.position.z - camPos.z);
+        matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees((float) cube.rotation.y));
+        matrices.multiply(RotationAxis.POSITIVE_X.rotationDegrees((float) cube.rotation.x));
+        matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees((float) cube.rotation.z));
+
+        matrices.scale(scale, scale, scale);
+
+        Matrix4f matrix = matrices.peek().getPositionMatrix();
+        float hw = cube.width / 2f;
+        float hh = cube.height / 2f;
+        float hd = cube.depth / 2f;
+        int r = 255, g = 255, b = 255;
+        int a = (int) (alpha * 255);
+
+        BufferBuilder buffer = Tessellator.getInstance().getBuffer();
+        buffer.begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_TEXTURE_COLOR);
+
+        // Front face
+        buffer.vertex(matrix, -hw, -hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
+
+        // Back face
+        buffer.vertex(matrix, -hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
+
+        // Top face
+        buffer.vertex(matrix, -hw, hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
+
+        // Bottom face
+        buffer.vertex(matrix, -hw, -hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
+
+        // Right face
+        buffer.vertex(matrix, hw, -hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
+
+        // Left face
+        buffer.vertex(matrix, -hw, -hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
+
+        Tessellator.getInstance().draw();
+        matrices.pop();
+    }
+
+    private static void renderCubeFrameTimed(MatrixStack matrices, Vec3d camPos, CubeFrameTimed cube) {
+        int framesLived = frameCounter - cube.startFrame;
+        float interpolatedFramesLived = framesLived + partialTicks;
+
+        float progress = interpolatedFramesLived / cube.durationFrames;
+        if (progress > 1f) progress = 1f;
+
+        // Calculate alpha with fade
+        float alpha = cube.baseAlpha;
+        if (cube.fade) {
+            float fadeStartProgress = (float) cube.fadeStartFrame / cube.durationFrames;
+            if (progress >= fadeStartProgress) {
+                float fadeRange = 1f - fadeStartProgress;
+                float fadeProgress = (progress - fadeStartProgress) / fadeRange;
+                alpha = cube.baseAlpha * (1f - fadeProgress);
+                if (alpha < 0f) alpha = 0f;
+            }
+        }
+
+        // Calculate scale with scale up
+        float scale = cube.scale;
+        if (cube.scaleUp) {
+            float scaleStartProgress = (float) cube.scaleStartFrame / cube.durationFrames;
+            if (progress >= scaleStartProgress) {
+                float scaleRange = 1f - scaleStartProgress;
+                float scaleProgress = (progress - scaleStartProgress) / scaleRange;
+                // Quadratic easing
+                scale = cube.scale * (1f + (cube.scaleFactor - 1f) * scaleProgress * scaleProgress);
+            }
+        }
+
+        RenderSystem.setShaderTexture(0, cube.texture);
+        RenderSystem.setShaderColor(1f, 1f, 1f, alpha);
+
+        matrices.push();
+        matrices.translate(cube.position.x - camPos.x, cube.position.y - camPos.y, cube.position.z - camPos.z);
+        matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees((float) cube.rotation.y));
+        matrices.multiply(RotationAxis.POSITIVE_X.rotationDegrees((float) cube.rotation.x));
+        matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees((float) cube.rotation.z));
+
+        matrices.scale(scale, scale, scale);
+
+        Matrix4f matrix = matrices.peek().getPositionMatrix();
+        float hw = cube.width / 2f;
+        float hh = cube.height / 2f;
+        float hd = cube.depth / 2f;
+        int r = 255, g = 255, b = 255;
+        int a = (int) (alpha * 255);
+
+        BufferBuilder buffer = Tessellator.getInstance().getBuffer();
+        buffer.begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_TEXTURE_COLOR);
+
+        // Front face
+        buffer.vertex(matrix, -hw, -hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
+
+        // Back face
+        buffer.vertex(matrix, -hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
+
+        // Top face
+        buffer.vertex(matrix, -hw, hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
+
+        // Bottom face
+        buffer.vertex(matrix, -hw, -hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
+
+        // Right face
+        buffer.vertex(matrix, hw, -hh, -hd).texture(0f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, -hh, hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, hw, hh, -hd).texture(0f, 0f).color(r, g, b, a).next();
+
+        // Left face
+        buffer.vertex(matrix, -hw, -hh, -hd).texture(1f, 1f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, -hd).texture(1f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, hh, hd).texture(0f, 0f).color(r, g, b, a).next();
+        buffer.vertex(matrix, -hw, -hh, hd).texture(0f, 1f).color(r, g, b, a).next();
+
+        Tessellator.getInstance().draw();
+        matrices.pop();
     }
 
     private static class Cube {
@@ -319,6 +520,58 @@ public final class CubeRenderer {
             this.scaleStart = scaleStart;
             this.scaleFactor = scaleFactor;
             this.baseAlpha = baseAlpha;
+        }
+    }
+
+    private static class CubeFrameTimed {
+        Vec3d position;
+        float width, height, depth;
+        Vec3d rotation;
+        float scale;
+        Identifier texture;
+        int durationFrames;
+        int startFrame;
+        boolean fade;
+        int fadeStartFrame;
+        boolean scaleUp;
+        int scaleStartFrame;
+        float scaleFactor;
+        float baseAlpha;
+
+        CubeFrameTimed(Vec3d pos, float w, float h, float d, Vec3d rot, float s, Identifier tex,
+                       int durationFrames, boolean fade, int fadeStartFrame,
+                       boolean scaleUp, int scaleStartFrame, float scaleFactor, float baseAlpha,
+                       int startFrame) {
+            this.position = pos;
+            this.width = w;
+            this.height = h;
+            this.depth = d;
+            this.rotation = rot;
+            this.scale = s;
+            this.texture = tex;
+            this.durationFrames = durationFrames;
+            this.startFrame = startFrame;
+            this.fade = fade;
+            this.fadeStartFrame = fadeStartFrame;
+            this.scaleUp = scaleUp;
+            this.scaleStartFrame = scaleStartFrame;
+            this.scaleFactor = scaleFactor;
+            this.baseAlpha = baseAlpha;
+        }
+    }
+
+    public static void clearAllCubes() {
+        synchronized (queuedCubes) {
+            queuedCubes.clear();
+        }
+        synchronized (queuedCubes) {
+            queuedCubes.clear();
+        }
+    }
+
+    public static void clearFrameQuads() {
+        synchronized (queuedCubes) {
+            queuedCubes.clear();
         }
     }
 }
